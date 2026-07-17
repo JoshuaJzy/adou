@@ -115,18 +115,18 @@ const FRAGS = {
   yi:    { char: '翼', mates: { zhang: 'zhangyi' } },
 };
 const HEROES = {
-  zhaoyun:    { name: '赵云', gold: true, color: '#b8901f', atk: 30, range: 125, interval: 0.8, skill: { cd: 25, type: 'qinjinqichu', label: '七进七出' } },
-  guanyu:     { name: '关羽', gold: true, color: '#35734a', atk: 30, range: 125, interval: 0.8, skill: { cd: 20, type: 'qinglong',     label: '青龙偃月' } },
-  zhangfei:   { name: '张飞', gold: true, color: '#a83a2c', atk: 30, range: 125, interval: 0.8, skill: { cd: 30, type: 'dangyang',     label: '当阳断喝' } },
-  huangzhong: { name: '黄忠', gold: true, color: '#8a6d2f', atk: 30, range: 240, interval: 0.8, skill: { cd: 25, type: 'baibu',        label: '百步穿杨' } },
-  machao:     { name: '马超', gold: true, color: '#8a5a2b', atk: 30, range: 125, interval: 0.8, skill: { cd: 20, type: 'tieqi',        label: '铁骑踏阵' } },
+  zhaoyun:    { name: '赵云', gold: true, color: '#b8901f', atk: 24, range: 125, interval: 0.8, skill: { cd: 25, type: 'qinjinqichu', label: '七进七出' } },
+  guanyu:     { name: '关羽', gold: true, color: '#35734a', atk: 24, range: 125, interval: 0.8, skill: { cd: 20, type: 'qinglong',     label: '青龙偃月' } },
+  zhangfei:   { name: '张飞', gold: true, color: '#a83a2c', atk: 24, range: 125, interval: 0.8, skill: { cd: 30, type: 'dangyang',     label: '当阳断喝' } },
+  huangzhong: { name: '黄忠', gold: true, color: '#8a6d2f', atk: 24, range: 240, interval: 0.8, skill: { cd: 25, type: 'baibu',        label: '百步穿杨' } },
+  machao:     { name: '马超', gold: true, color: '#8a5a2b', atk: 24, range: 125, interval: 0.8, skill: { cd: 20, type: 'tieqi',        label: '铁骑踏阵' } },
   liubei:     { name: '刘备', gold: true, color: '#2f6ea5', atk: 0,  range: 180, interval: 1,   skill: null, aura: true,               label: '仁德' },
-  guanping:   { name: '关平', gold: false, color: '#7a4f9e', atk: 20, range: 125, interval: 0.8, skill: null },
-  guanxing:   { name: '关兴', gold: false, color: '#7a4f9e', atk: 20, range: 125, interval: 0.8, skill: null },
-  zhangbao:   { name: '张苞', gold: false, color: '#7a4f9e', atk: 20, range: 125, interval: 0.8, skill: null },
-  huanggai:   { name: '黄盖', gold: false, color: '#7a4f9e', atk: 20, range: 125, interval: 0.8, skill: null },
-  huangzu:    { name: '黄祖', gold: false, color: '#7a4f9e', atk: 20, range: 125, interval: 0.8, skill: null },
-  zhangyi:    { name: '张翼', gold: false, color: '#7a4f9e', atk: 20, range: 125, interval: 0.8, skill: null },
+  guanping:   { name: '关平', gold: false, color: '#7a4f9e', atk: 16, range: 125, interval: 0.8, skill: null },
+  guanxing:   { name: '关兴', gold: false, color: '#7a4f9e', atk: 16, range: 125, interval: 0.8, skill: null },
+  zhangbao:   { name: '张苞', gold: false, color: '#7a4f9e', atk: 16, range: 125, interval: 0.8, skill: null },
+  huanggai:   { name: '黄盖', gold: false, color: '#7a4f9e', atk: 16, range: 125, interval: 0.8, skill: null },
+  huangzu:    { name: '黄祖', gold: false, color: '#7a4f9e', atk: 16, range: 125, interval: 0.8, skill: null },
+  zhangyi:    { name: '张翼', gold: false, color: '#7a4f9e', atk: 16, range: 125, interval: 0.8, skill: null },
 };
 function fragColor(fkey) { // 碎片边框色：取它能合成的第一个（金色优先）武将色
   const mates = FRAGS[fkey].mates;
@@ -138,10 +138,10 @@ function fragColor(fkey) { // 碎片边框色：取它能合成的第一个（�
 // ---------- 敌军 ----------
 const CELL_SPEED = PITCH; // 1格 = 58px
 const ENEMY_TYPES = {
-  zei:   { char: '贼', hp: 60,   speed: 0.7,  reward: 2,   scale: 1.0 },
-  fei:   { char: '匪', hp: 40,   speed: 1.1,  reward: 2,   scale: 1.0 },
-  zu:    { char: '卒', hp: 90,   speed: 0.8,  reward: 5,   scale: 1.0 },
-  jia:   { char: '甲', hp: 180,  speed: 0.45, reward: 5,   scale: 1.0, armor: 2 },
+  zei:   { char: '贼', hp: 60,   speed: 0.7,  reward: 1,   scale: 1.0 },
+  fei:   { char: '匪', hp: 40,   speed: 1.1,  reward: 1,   scale: 1.0 },
+  zu:    { char: '卒', hp: 90,   speed: 0.8,  reward: 1,   scale: 1.0 },
+  jia:   { char: '甲', hp: 180,  speed: 0.45, reward: 1,   scale: 1.0, armor: 2 },
   jiao:  { char: '角', hp: 1500, speed: 0.5,  reward: 100, scale: 1.8, boss: 'summon2', bname: '张角' },
 };
 
@@ -157,16 +157,16 @@ function waveComp(mode, n) {
   if (mode === 'map') {
     hpMul = 1 + 0.10 * (n - 1); // 质量逐波提升：敌人血量随波数成长
     switch (n) {
-      case 1:  push('zei', 7, 1.5); break;
-      case 2:  push('zei', 9, 1.3); push('fei', 3, 1.8, 4); break;
-      case 3:  push('zei', 10, 1.0); push('fei', 5, 1.5, 3); push('zu', 2, 2.2, 6); break;
-      case 4:  push('zei', 11, 0.95); push('fei', 6, 1.4, 3); push('zu', 3, 2.0, 6); push('jia', 1, 0, 9); break;
-      case 5:  push('zei', 12, 0.9); push('fei', 7, 1.3, 2); push('zu', 4, 1.9, 5); push('jia', 4, 2.2, 8); break;
-      case 6:  push('zei', 14, 0.85); push('fei', 8, 1.2, 2); push('zu', 6, 1.8, 5); push('jia', 5, 2.0, 8); break;
-      case 7:  push('zei', 12, 0.85); push('fei', 8, 1.1, 2); push('zu', 8, 1.4, 5); push('jia', 10, 1.3, 8); break;
-      case 8:  push('zei', 13, 0.8); push('fei', 9, 1.0, 2); push('zu', 11, 1.2, 5); push('jia', 13, 1.2, 8); break;
-      case 9:  push('zei', 14, 0.75); push('fei', 10, 0.95, 2); push('zu', 13, 1.1, 5); push('jia', 16, 1.1, 8); break;
-      case 10: push('zei', 6, 1.1); push('jiao', 1, 0, 4); push('fei', 5, 1.3, 10); push('jia', 9, 1.4, 14); break;
+      case 1:  push('zei', 10, 1.2); break;
+      case 2:  push('zei', 14, 1.1); push('fei', 4, 1.8, 5); break;
+      case 3:  push('zei', 16, 1.0); push('fei', 6, 1.6, 4); push('zu', 3, 2.0, 8); break;
+      case 4:  push('zei', 20, 0.95); push('fei', 8, 1.5, 4); push('zu', 5, 1.9, 8); break;
+      case 5:  push('zei', 24, 0.9); push('fei', 10, 1.4, 3); push('zu', 7, 1.8, 7); push('jia', 4, 2.2, 12); break;
+      case 6:  push('zei', 28, 0.85); push('fei', 12, 1.3, 3); push('zu', 9, 1.7, 7); push('jia', 6, 2.0, 12); break;
+      case 7:  push('zei', 32, 0.8); push('fei', 14, 1.2, 3); push('zu', 11, 1.6, 7); push('jia', 8, 1.9, 12); break;
+      case 8:  push('zei', 36, 0.75); push('fei', 16, 1.1, 3); push('zu', 13, 1.5, 7); push('jia', 10, 1.8, 12); break;
+      case 9:  push('zei', 40, 0.7); push('fei', 18, 1.0, 3); push('zu', 15, 1.4, 7); push('jia', 13, 1.7, 12); break;
+      case 10: push('zei', 12, 0.9); push('jiao', 1, 0, 5); push('fei', 5, 1.3, 12); push('jia', 7, 1.6, 16); break;
     }
   } else { // 无尽：每波 10+2n 个，血量 1+0.15n，每 10 波强化 Boss
     hpMul = 1 + 0.15 * n;
