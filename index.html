@@ -1,0 +1,1773 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>单骑救主 · 汉字塔防</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #1a1611;
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: none;
+  }
+  #game {
+    box-shadow: 0 0 40px rgba(0,0,0,.8);
+    border-radius: 4px;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+'use strict';
+/* ============================================================
+ * 单骑救主·汉字塔防 —— 按 PRD v2 实现
+ * 8×8 蛇形走廊纯塔防：20馒头五连征兵，同字无限合并，
+ * 名将单字横向相邻自动合成两格武将，击退10波保卫阿斗。
+ * ============================================================ */
+
+// ---------- 逻辑分辨率与几何 ----------
+const W = 480, H = 854;
+const COLS = 8, ROWS = 8;
+const CELL = 54, GAP = 4, PITCH = CELL + GAP;       // 58
+const BOARD_W = COLS * CELL + (COLS - 1) * GAP;     // 460
+const BOARD_X = (W - BOARD_W) / 2;                  // 10
+const BOARD_Y = 58;
+const BOARD_B = BOARD_Y + ROWS * CELL + (ROWS - 1) * GAP; // 518
+const TOPBAR_H = 46;
+
+// 蛇形路径拐点（格坐标）：右上草丛出生 → 右下阿斗
+const WAYPOINTS = [[7, 0], [0, 0], [0, 2], [7, 2], [7, 4], [0, 4], [0, 6], [7, 6], [7, 7]];
+const SPAWN_CELL = { col: 7, row: 0 };
+const ADOU_CELL = { col: 7, row: 7 };
+
+const BTN_FIGHT   = { x: 130, y: 536, w: 220, h: 56 };
+const HAND_N = 5, HAND_W = 56, HAND_H = 62, HAND_GAP = 8;
+const HAND_X = (W - (HAND_N * HAND_W + (HAND_N - 1) * HAND_GAP)) / 2; // 84
+const HAND_Y = 642;
+const BTN_RECRUIT = { x: 90, y: 722, w: 220, h: 62 };
+const BTN_SELL    = { x: 326, y: 722, w: 64, h: 62 };
+const BTN_PAUSE   = { x: 8,  y: 6, w: 34, h: 34 };
+const BTN_SOUND   = { x: 438, y: 6, w: 34, h: 34 };
+
+const FONT_KAI  = '"Kaiti SC","STKaiti","KaiTi","SimKai",serif';
+const FONT_XING = '"Xingkai SC","STXingkai","Kaiti SC","STKaiti","KaiTi",serif';
+
+// ---------- 格子类型 ----------
+function cellX(c) { return BOARD_X + c * PITCH; }
+function cellY(r) { return BOARD_Y + r * PITCH; }
+function cellCX(c) { return cellX(c) + CELL / 2; }
+function cellCY(r) { return cellY(r) + CELL / 2; }
+function isAdouCell(c, r) { return c === ADOU_CELL.col && r === ADOU_CELL.row; }
+function isPathCell(c, r) {
+  if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return false;
+  if (isAdouCell(c, r)) return true;
+  if (r % 2 === 0) return true;                    // 行 0/2/4/6 全为路径
+  if (r === 1 && c === 0) return true;             // 竖向连接段
+  if (r === 3 && c === 7) return true;
+  if (r === 5 && c === 0) return true;
+  return false;
+}
+function isShelfCell(c, r) { // 可放置架层
+  if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return false;
+  if (r === 1 && c >= 1) return true;
+  if (r === 3 && c <= 6) return true;
+  if (r === 5 && c >= 1) return true;
+  if (r === 7 && c <= 6) return true;
+  return false;
+}
+
+// ---------- 基础兵种（合并无上限：攻击 ×1.6/级，农产 ×1.6/级） ----------
+const BASE_UNITS = {
+  dao:   { char: '刀', atk1: 10, interval: 0.8,  range: 70,  type: 'melee'  }, // 相邻4格
+  qiang: { char: '枪', atk1: 8,  interval: 0.7,  range: 128, type: 'pierce' }, // 十字直线2格·贯穿
+  qi:    { char: '骑', atk1: 6,  interval: 0.53, range: 95,  type: 'melee'  }, // 相邻8格（1.5/s）
+  gong:  { char: '弓', atk1: 5,  interval: 1.2,  range: 180, type: 'shoot'  }, // 半径3格
+  nong:  { char: '农', atk1: 0,  interval: 5.0,  range: 0,   type: 'farm', farm1: 3 },
+};
+function baseAtk(kind, lv) { return Math.round(BASE_UNITS[kind].atk1 * Math.pow(1.6, lv - 1)); }
+function farmOf(lv)        { return Math.round(BASE_UNITS.nong.farm1 * Math.pow(1.6, lv - 1)); }
+
+// ---------- 武将碎片（18 字池，横向相邻自动合成） ----------
+const FRAGS = {
+  zhao:  { char: '赵', mates: { yun: 'zhaoyun' } },
+  yun:   { char: '云', mates: { zhao: 'zhaoyun' } },
+  guan:  { char: '关', mates: { yu: 'guanyu', ping: 'guanping', xing: 'guanxing' } },
+  yu:    { char: '羽', mates: { guan: 'guanyu' } },
+  zhang: { char: '张', mates: { fei: 'zhangfei', bao: 'zhangbao', yi: 'zhangyi' } },
+  fei:   { char: '飞', mates: { zhang: 'zhangfei' } },
+  huang: { char: '黄', mates: { zhong: 'huangzhong', gai: 'huanggai', zu: 'huangzu' } },
+  zhong: { char: '忠', mates: { huang: 'huangzhong' } },
+  ma:    { char: '马', mates: { chao: 'machao' } },
+  chao:  { char: '超', mates: { ma: 'machao' } },
+  liu:   { char: '刘', mates: { bei: 'liubei' } },
+  bei:   { char: '备', mates: { liu: 'liubei' } },
+  ping:  { char: '平', mates: { guan: 'guanping' } },
+  xing:  { char: '兴', mates: { guan: 'guanxing' } },
+  bao:   { char: '苞', mates: { zhang: 'zhangbao' } },
+  gai:   { char: '盖', mates: { huang: 'huanggai' } },
+  zu:    { char: '祖', mates: { huang: 'huangzu' } },
+  yi:    { char: '翼', mates: { zhang: 'zhangyi' } },
+};
+const HEROES = {
+  zhaoyun:    { name: '赵云', gold: true, color: '#b8901f', atk: 30, range: 125, interval: 0.8, skill: { cd: 25, type: 'qinjinqichu', label: '七进七出' } },
+  guanyu:     { name: '关羽', gold: true, color: '#35734a', atk: 30, range: 125, interval: 0.8, skill: { cd: 20, type: 'qinglong',     label: '青龙偃月' } },
+  zhangfei:   { name: '张飞', gold: true, color: '#a83a2c', atk: 30, range: 125, interval: 0.8, skill: { cd: 30, type: 'dangyang',     label: '当阳断喝' } },
+  huangzhong: { name: '黄忠', gold: true, color: '#8a6d2f', atk: 30, range: 240, interval: 0.8, skill: { cd: 25, type: 'baibu',        label: '百步穿杨' } },
+  machao:     { name: '马超', gold: true, color: '#8a5a2b', atk: 30, range: 125, interval: 0.8, skill: { cd: 20, type: 'tieqi',        label: '铁骑踏阵' } },
+  liubei:     { name: '刘备', gold: true, color: '#2f6ea5', atk: 0,  range: 180, interval: 1,   skill: null, aura: true,               label: '仁德' },
+  guanping:   { name: '关平', gold: false, color: '#7a4f9e', atk: 20, range: 125, interval: 0.8, skill: null },
+  guanxing:   { name: '关兴', gold: false, color: '#7a4f9e', atk: 20, range: 125, interval: 0.8, skill: null },
+  zhangbao:   { name: '张苞', gold: false, color: '#7a4f9e', atk: 20, range: 125, interval: 0.8, skill: null },
+  huanggai:   { name: '黄盖', gold: false, color: '#7a4f9e', atk: 20, range: 125, interval: 0.8, skill: null },
+  huangzu:    { name: '黄祖', gold: false, color: '#7a4f9e', atk: 20, range: 125, interval: 0.8, skill: null },
+  zhangyi:    { name: '张翼', gold: false, color: '#7a4f9e', atk: 20, range: 125, interval: 0.8, skill: null },
+};
+function fragColor(fkey) { // 碎片边框色：取它能合成的第一个（金色优先）武将色
+  const mates = FRAGS[fkey].mates;
+  let hk = null;
+  for (const m in mates) { const h = mates[m]; if (!hk || HEROES[h].gold) hk = h; }
+  return HEROES[hk].color;
+}
+
+// ---------- 敌军 ----------
+const CELL_SPEED = PITCH; // 1格 = 58px
+const ENEMY_TYPES = {
+  zei:   { char: '贼', hp: 40,   speed: 0.7,  reward: 2,   scale: 1.0 },
+  fei:   { char: '匪', hp: 25,   speed: 1.1,  reward: 2,   scale: 1.0 },
+  zu:    { char: '卒', hp: 60,   speed: 0.8,  reward: 5,   scale: 1.0 },
+  jia:   { char: '甲', hp: 120,  speed: 0.45, reward: 5,   scale: 1.0, armor: 2 },
+  jiao:  { char: '角', hp: 1500, speed: 0.5,  reward: 100, scale: 1.8, boss: 'summon2', bname: '张角' },
+};
+
+// ---------- 波次（巨鹿 10 波 + 无尽） ----------
+const MAP_WAVES = 10;
+function waveComp(mode, n) {
+  const L = [];
+  const push = (type, count, gap, startAt) => {
+    let t = startAt || 0;
+    for (let i = 0; i < count; i++) { L.push({ type, delay: t }); t += gap; }
+  };
+  let hpMul = 1;
+  if (mode === 'map') {
+    switch (n) {
+      case 1:  push('zei', 6, 1.3); break;
+      case 2:  push('zei', 8, 1.2); break;
+      case 3:  push('zei', 8, 1.1); push('fei', 3, 1.8, 3); break;
+      case 4:  push('zei', 10, 1.0); push('fei', 4, 1.6, 3); break;
+      case 5:  push('zei', 10, 1.0); push('fei', 5, 1.5, 2); push('jia', 2, 2.5, 6); break;
+      case 6:  push('zei', 12, 0.95); push('fei', 6, 1.4, 2); push('jia', 3, 2.2, 6); break;
+      case 7:  push('zei', 12, 0.9); push('fei', 8, 1.3, 2); push('jia', 4, 2.0, 5); break;
+      case 8:  push('zei', 14, 0.85); push('fei', 8, 1.2, 2); push('jia', 5, 1.8, 5); break;
+      case 9:  push('zei', 16, 0.8); push('fei', 10, 1.1, 2); push('jia', 6, 1.6, 5); break;
+      case 10: push('zei', 6, 1.2); push('jiao', 1, 0, 4); push('fei', 4, 1.8, 12); break;
+    }
+  } else { // 无尽：每波 10+2n 个，血量 1+0.15n，每 10 波强化 Boss
+    hpMul = 1 + 0.15 * n;
+    const total = 10 + 2 * n;
+    const gap = Math.max(0.5, 1.1 - n * 0.03);
+    for (let i = 0; i < total; i++) {
+      const r = Math.random();
+      let type = 'zei';
+      if (n >= 4) {
+        if (r < 0.35) type = 'zei'; else if (r < 0.6) type = 'fei';
+        else if (r < 0.85) type = 'zu'; else type = 'jia';
+      } else {
+        if (r < 0.5) type = 'zei'; else if (r < 0.8) type = 'fei'; else type = 'jia';
+      }
+      L.push({ type, delay: i * gap });
+    }
+    if (n % 10 === 0) L.push({ type: 'jiao', delay: total * gap * 0.5, bossBoost: 1 + n / 10 });
+  }
+  L.sort((a, b) => a.delay - b.delay);
+  return { list: L, hpMul };
+}
+
+// ---------- 全局状态 ----------
+const G = {
+  scene: 'title',        // title | play | win | lose
+  mode: 'map',           // map | endless
+  paused: false,
+  muted: false,
+  buns: 20,
+  shovels: 0,
+  lives: 3,
+  wave: 0,
+  waveState: 'prep',     // prep | combat
+  prepTimer: 0,
+  combatTime: 0,
+  spawnQueue: [],
+  spawnIdx: 0,
+  hpMul: 1,
+  kills: 0,
+  board: [],             // [row][col] -> unit | null（武将两格指向同一对象）
+  wasteland: [],         // [row][col] -> bool（架层中的未开荒地）
+  hand: [null, null, null, null, null],
+  units: [],
+  enemies: [],
+  projs: [], floats: [], parts: [], rings: [],
+  drag: null,
+  choice: null,          // 武将歧义选择条 {frag, opts, t}
+  toast: null, banner: null,
+  shake: 0, redFlash: 0,
+  time: 0,
+  bestEndless: 0,
+  auto: false,
+};
+const SAVE_KEY = 'danji_jiuzhu_best';
+function resetGame(mode) {
+  G.mode = mode;
+  G.buns = 20; G.shovels = 0; G.lives = 3;
+  G.wave = 0; G.waveState = 'prep'; G.prepTimer = 0;
+  G.spawnQueue = []; G.spawnIdx = 0; G.hpMul = 1;
+  G.kills = 0;
+  G.units = []; G.enemies = []; G.projs = []; G.floats = []; G.parts = []; G.rings = [];
+  G.hand = [null, null, null, null, null];
+  G.drag = null; G.choice = null; G.toast = null; G.banner = null;
+  G.paused = false; G.shake = 0; G.redFlash = 0;
+  G.board = []; G.wasteland = [];
+  for (let r = 0; r < ROWS; r++) {
+    G.board.push(new Array(COLS).fill(null));
+    G.wasteland.push(new Array(COLS).fill(false));
+  }
+  // 开局解锁：行 3 全部 7 格 + 行 1 中部 3 格（列 2/3/4）；其余架层为荒地
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    if (isShelfCell(c, r)) {
+      const open = (r === 3) || (r === 1 && c >= 2 && c <= 4);
+      G.wasteland[r][c] = !open;
+    }
+  }
+}
+
+// ---------- 工具 ----------
+let _uid = 1;
+function uid() { return _uid++; }
+function rand(a, b) { return a + Math.random() * (b - a); }
+function irand(n) { return Math.floor(Math.random() * n); }
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function dist(x1, y1, x2, y2) { return Math.hypot(x2 - x1, y2 - y1); }
+function inRect(p, r) { return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h; }
+function fmtNum(n) {
+  n = Math.round(n);
+  if (n >= 100000) return Math.round(n / 10000) + '万';
+  if (n >= 10000) return (n / 10000).toFixed(1) + '万';
+  return String(n);
+}
+function pointToCell(p) {
+  if (p.x < BOARD_X || p.x > BOARD_X + BOARD_W || p.y < BOARD_Y || p.y > BOARD_B) return null;
+  const c = Math.floor((p.x - BOARD_X) / PITCH);
+  const r = Math.floor((p.y - BOARD_Y) / PITCH);
+  if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return null;
+  return { col: c, row: r };
+}
+function handSlotRect(i) { return { x: HAND_X + i * (HAND_W + HAND_GAP), y: HAND_Y, w: HAND_W, h: HAND_H }; }
+function pointToHand(p) {
+  for (let i = 0; i < HAND_N; i++) if (inRect(p, handSlotRect(i))) return i;
+  return -1;
+}
+function toast(txt) { G.toast = { txt, t: 0 }; }
+function banner(txt) { G.banner = { txt, t: 0 }; }
+function addFloat(x, y, txt, color, big) { G.floats.push({ x, y, txt, color, t: 0, dur: 0.9, big: !!big }); }
+function addRing(x, y, color, maxR) { G.rings.push({ x, y, color, t: 0, dur: 0.45, maxR: maxR || 46 }); }
+function addParts(x, y, color, n, spd) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, Math.PI * 2), s = rand(spd * 0.3, spd);
+    G.parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 30, t: 0, dur: rand(0.3, 0.6), color, r: rand(1.5, 3.5) });
+  }
+}
+
+// ---------- 音效（WebAudio 合成） ----------
+const AudioFX = {
+  ctx: null,
+  ensure() {
+    if (!this.ctx) {
+      try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { /* ignore */ }
+    }
+    if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+  },
+  tone(freq, dur, type, vol, slide) {
+    if (G.muted || !this.ctx) return;
+    const t0 = this.ctx.currentTime;
+    const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = type || 'square';
+    o.frequency.setValueAtTime(freq, t0);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t0 + dur);
+    g.gain.setValueAtTime(vol || 0.08, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    o.connect(g); g.connect(this.ctx.destination);
+    o.start(t0); o.stop(t0 + dur + 0.02);
+  },
+  noise(dur, vol, lp) {
+    if (G.muted || !this.ctx) return;
+    const t0 = this.ctx.currentTime;
+    const len = Math.floor(this.ctx.sampleRate * dur);
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = this.ctx.createBufferSource(); src.buffer = buf;
+    const f = this.ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = lp || 1200;
+    const g = this.ctx.createGain(); g.gain.setValueAtTime(vol || 0.15, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    src.connect(f); f.connect(g); g.connect(this.ctx.destination);
+    src.start(t0);
+  },
+  click()  { this.tone(660, 0.06, 'square', 0.05); },
+  hit()    { this.noise(0.07, 0.10, 1600); },
+  shoot()  { this.tone(880, 0.05, 'sawtooth', 0.03, -300); },
+  merge()  { this.tone(420, 0.09, 'triangle', 0.10); setTimeout(() => this.tone(630, 0.12, 'triangle', 0.10), 70); },
+  gong()   { this.tone(320, 0.5, 'sine', 0.16, -120); this.noise(0.4, 0.08, 500); },
+  hero()   { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => this.tone(f, 0.16, 'triangle', 0.10), i * 90)); },
+  coin()   { this.tone(990, 0.07, 'sine', 0.06); setTimeout(() => this.tone(1320, 0.09, 'sine', 0.05), 50); },
+  hurt()   { this.tone(180, 0.25, 'sawtooth', 0.14, -100); },
+  warn()   { this.tone(300, 0.15, 'square', 0.08, -80); },
+  drum()   { this.noise(0.18, 0.22, 240); setTimeout(() => this.noise(0.22, 0.18, 200), 160); },
+  win()    { [523, 659, 784, 1046, 1318].forEach((f, i) => setTimeout(() => this.tone(f, 0.25, 'triangle', 0.10), i * 130)); },
+  lose()   { [440, 370, 311, 247].forEach((f, i) => setTimeout(() => this.tone(f, 0.3, 'sawtooth', 0.08), i * 160)); },
+};
+
+// ---------- 单位工厂 ----------
+function makeBase(kind, level) {
+  const def = BASE_UNITS[kind];
+  const lv = level || 1;
+  return {
+    id: uid(), kind, level: lv, isFrag: false, isHero: false,
+    atk: baseAtk(kind, lv), range: def.range,
+    interval: def.interval, timer: rand(0, def.interval),
+    lungeT: 0, lungeDx: 0, lungeDy: 0, flash: 0,
+    bobSeed: rand(0, 6.28),
+  };
+}
+function makeFrag(fkey) {
+  return {
+    id: uid(), kind: 'frag_' + fkey, fkey, level: 0, isFrag: true, isHero: false,
+    atk: 0, range: 0, interval: 1, timer: 0,
+    lungeT: 0, lungeDx: 0, lungeDy: 0, flash: 0,
+    bobSeed: rand(0, 6.28),
+  };
+}
+function makeHero(hkey) {
+  const def = HEROES[hkey];
+  return {
+    id: uid(), kind: 'hero_' + hkey, hkey, level: 1, kills: 0, isFrag: false, isHero: true, wide: 2,
+    atk: def.atk, range: def.range,
+    interval: def.interval, timer: rand(0, def.interval),
+    skillTimer: def.skill ? def.skill.cd : 0,
+    lungeT: 0, lungeDx: 0, lungeDy: 0, flash: 0,
+    bobSeed: rand(0, 6.28),
+  };
+}
+function unitChar(u) {
+  if (u.isFrag) return FRAGS[u.fkey].char;
+  if (u.isHero) return HEROES[u.hkey].name;
+  return BASE_UNITS[u.kind].char;
+}
+function unitValue(u) { // 出售返还
+  if (u.isFrag) return 2;
+  if (u.isHero) return 30;
+  return 2 * Math.pow(2, u.level - 1);
+}
+function heroAtk(u) { // 武将按击杀升级：×1.5/级
+  return Math.round(u.atk * Math.pow(1.5, u.level - 1));
+}
+
+// ---------- 棋盘占用 ----------
+function boardAt(c, r) {
+  if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return null;
+  return G.board[r][c];
+}
+function unitCX(u) { return u.isHero ? cellX(u.col) + (2 * CELL + GAP) / 2 : cellCX(u.col); }
+function unitCY(u) { return cellCY(u.row); }
+function cellFree(c, r) {
+  return isShelfCell(c, r) && !G.wasteland[r][c] && !G.board[r][c];
+}
+function placeOnBoard(u, col, row) {
+  G.board[row][col] = u;
+  u.col = col; u.row = row; delete u.handSlot;
+  if (!G.units.includes(u)) G.units.push(u);
+}
+function placeHeroOnBoard(u, col, row) {
+  G.board[row][col] = u;
+  G.board[row][col + 1] = u;
+  u.col = col; u.row = row; delete u.handSlot;
+  if (!G.units.includes(u)) G.units.push(u);
+}
+function removeFromBoard(u) {
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) if (G.board[r][c] === u) G.board[r][c] = null;
+  const i = G.units.indexOf(u);
+  if (i >= 0) G.units.splice(i, 1);
+  delete u.col; delete u.row;
+}
+function placeInHand(u, slot) {
+  G.hand[slot] = u; u.handSlot = slot;
+  delete u.col; delete u.row;
+}
+function firstFreeCell() {
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) if (cellFree(c, r)) return { col: c, row: r };
+  return null;
+}
+
+// ---------- 征兵（20馒头五连，旧牌刷新；铲子10%直接入库） ----------
+const RECRUIT_COST = 20;
+function drawOneTile() {
+  if (Math.random() < 0.10) return 'shovel';
+  const r = Math.random() * 90; // 剩余 90% 归字块
+  if (r < 18) return makeBase('dao');
+  if (r < 34.2) return makeBase('gong');
+  if (r < 49.5) return makeBase('qiang');
+  if (r < 63.9) return makeBase('qi');
+  if (r < 75.6) return makeBase('nong');
+  // 武将单字：50% 概率给出已持有落单碎片的另一半
+  const owned = new Set();
+  for (const u of G.units) if (u.isFrag) owned.add(u.fkey);
+  for (const h of G.hand) if (h && h.isFrag) owned.add(h.fkey);
+  const want = [];
+  for (const k of owned) {
+    for (const m in FRAGS[k].mates) if (!owned.has(m)) want.push(m);
+  }
+  if (want.length && Math.random() < 0.5) return makeFrag(want[irand(want.length)]);
+  const keys = Object.keys(FRAGS);
+  return makeFrag(keys[irand(keys.length)]);
+}
+function recruit() {
+  if (G.buns < RECRUIT_COST) { toast('馒头不足！'); AudioFX.warn(); return; }
+  G.buns -= RECRUIT_COST;
+  G.hand = [null, null, null, null, null]; // 旧手牌刷新消失
+  let shovelGot = 0;
+  for (let i = 0; i < HAND_N; i++) {
+    let t = drawOneTile(), guard = 0;
+    while (t === 'shovel' && guard++ < 5) { shovelGot++; t = drawOneTile(); }
+    if (t === 'shovel') { shovelGot++; continue; }
+    G.hand[i] = t; t.handSlot = i;
+  }
+  if (shovelGot > 0) { G.shovels += shovelGot; toast('获得洛阳铲 ×' + shovelGot + '，点击「垦」格扩地'); }
+  AudioFX.click();
+  const r0 = handSlotRect(2);
+  addParts(r0.x + r0.w / 2, r0.y + r0.h / 2, '#555', 10, 80);
+}
+
+// ---------- 基础合并（同字同级 → Lv+1，无上限） ----------
+function canMergeBase(a, b) {
+  return a && b && a !== b && !a.isFrag && !a.isHero && !b.isFrag && !b.isHero &&
+    a.kind === b.kind && a.level === b.level;
+}
+function doMergeBase(uA, uB, tCol, tRow, aHandIdx) {
+  if (uA.col !== undefined) removeFromBoard(uA);
+  else if (aHandIdx !== undefined) { G.hand[aHandIdx] = null; delete uA.handSlot; }
+  removeFromBoard(uB);
+  const nu = makeBase(uA.kind, uA.level + 1);
+  placeOnBoard(nu, tCol, tRow);
+  addRing(cellCX(tCol), cellCY(tRow), '#444');
+  addParts(cellCX(tCol), cellCY(tRow), '#333', 10, 100);
+  AudioFX.merge();
+  return true;
+}
+
+// ---------- 武将自动合成（横向相邻，含歧义选择条） ----------
+function doHeroMerge(uA, uB, hkey) {
+  const row = uA.row;
+  const left = Math.min(uA.col, uB.col);
+  removeFromBoard(uA);
+  removeFromBoard(uB);
+  const nu = makeHero(hkey);
+  placeHeroOnBoard(nu, left, row);
+  const cx = unitCX(nu), cy = unitCY(nu);
+  addRing(cx, cy, HEROES[hkey].color, 70);
+  addParts(cx, cy, HEROES[hkey].color, 24, 120);
+  if (HEROES[hkey].gold) {
+    AudioFX.hero();
+    banner(HEROES[hkey].name + ' 登场！');
+    if (HEROES[hkey].skill) toast('【' + HEROES[hkey].skill.label + '】蓄势待发');
+  } else {
+    AudioFX.gong();
+  }
+}
+function scanHeroMerge() {
+  if (G.choice || G.scene !== 'play') return;
+  let single = null;
+  for (const u of G.units.slice()) {
+    if (!u.isFrag || u.col === undefined) continue;
+    const opts = [];
+    for (const dc of [-1, 1]) {
+      const n = boardAt(u.col + dc, u.row);
+      if (n && n.isFrag && FRAGS[u.fkey].mates[n.fkey]) {
+        opts.push({ n, hkey: FRAGS[u.fkey].mates[n.fkey] });
+      }
+    }
+    // 去重（同一名武将只算一次）
+    const seen = new Set();
+    const uniq = opts.filter(o => !seen.has(o.hkey) && seen.add(o.hkey));
+    if (uniq.length >= 2) { // 歧义优先弹选择条
+      uniq.sort((a, b) => (HEROES[b.hkey].gold ? 1 : 0) - (HEROES[a.hkey].gold ? 1 : 0)); // 金色优先
+      G.choice = { frag: u, opts: uniq, t: 1.6 };
+      return;
+    }
+    if (uniq.length === 1 && !single) single = { u, n: uniq[0].n, hkey: uniq[0].hkey };
+  }
+  if (single) doHeroMerge(single.u, single.n, single.hkey);
+}
+function resolveChoice(idx) {
+  const ch = G.choice;
+  if (!ch) return;
+  G.choice = null;
+  const o = ch.opts[clamp(idx, 0, ch.opts.length - 1)];
+  // 碎片可能已被拖走，校验
+  if (ch.frag.col === undefined || o.n.col === undefined || !G.units.includes(ch.frag) || !G.units.includes(o.n)) return;
+  doHeroMerge(ch.frag, o.n, o.hkey);
+}
+
+// ---------- 输入处理 ----------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+function toLogical(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+}
+canvas.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  AudioFX.ensure();
+  handleDown(toLogical(e));
+});
+canvas.addEventListener('pointermove', (e) => {
+  e.preventDefault();
+  const p = toLogical(e);
+  if (G.drag) { G.drag.x = p.x; G.drag.y = p.y; G.drag.moved = true; }
+});
+canvas.addEventListener('pointerup', (e) => {
+  e.preventDefault();
+  const p = toLogical(e);
+  if (G.drag) handleDrop(p);
+});
+canvas.addEventListener('pointercancel', () => { G.drag = null; });
+canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+function titleButtons() {
+  return [
+    { key: 'map', x: W / 2 - 110, y: 520, w: 220, h: 62, label: '开始闯关' },
+    { key: 'endless', x: W / 2 - 110, y: 598, w: 220, h: 56, label: '无尽模式' },
+  ];
+}
+function resultButtons() {
+  return [
+    { key: 'b1', x: W / 2 - 110, y: 560, w: 220, h: 58 },
+    { key: 'b2', x: W / 2 - 110, y: 634, w: 220, h: 50 },
+  ];
+}
+
+function handleDown(p) {
+  if (inRect(p, BTN_SOUND)) { G.muted = !G.muted; return; }
+  if (G.scene === 'title') {
+    for (const b of titleButtons()) {
+      if (inRect(p, b)) {
+        AudioFX.click();
+        resetGame(b.key);
+        G.scene = 'play';
+        banner(b.key === 'map' ? '巨鹿 · 布阵御敌' : '无尽沙场 · 曹军源源不绝');
+        return;
+      }
+    }
+    return;
+  }
+  if (G.scene === 'win' || G.scene === 'lose') {
+    const [b1, b2] = resultButtons();
+    if (inRect(p, b1)) {
+      AudioFX.click();
+      if (G.scene === 'win') { resetGame('endless'); } else { resetGame(G.mode); }
+      G.scene = 'play';
+      return;
+    }
+    if (inRect(p, b2)) { AudioFX.click(); G.scene = 'title'; return; }
+    return;
+  }
+  if (G.scene !== 'play') return;
+  if (inRect(p, BTN_PAUSE)) { G.paused = !G.paused; AudioFX.click(); return; }
+  if (G.paused) return;
+
+  // 武将歧义选择条
+  if (G.choice) {
+    const frag = G.choice.frag;
+    const bx = clamp(unitCX(frag) - 110, 10, W - 230), by = cellY(frag.row) - 52;
+    for (let i = 0; i < G.choice.opts.length; i++) {
+      const r = { x: bx + i * 116, y: by, w: 108, h: 40 };
+      if (inRect(p, r)) { resolveChoice(i); AudioFX.click(); return; }
+    }
+    // 点空白处默认金色（第一个）
+    resolveChoice(0);
+    return;
+  }
+
+  if (G.waveState === 'prep' && inRect(p, BTN_FIGHT)) { startWave(); return; }
+  if (inRect(p, BTN_RECRUIT)) { recruit(); return; }
+
+  const hi = pointToHand(p);
+  if (hi >= 0 && G.hand[hi]) {
+    G.drag = { unit: G.hand[hi], from: 'hand', fromIdx: hi, x: p.x, y: p.y, moved: false };
+    return;
+  }
+  const cell = pointToCell(p);
+  if (cell && isShelfCell(cell.col, cell.row)) {
+    if (G.wasteland[cell.row][cell.col]) {
+      if (G.shovels > 0) {
+        G.shovels--;
+        G.wasteland[cell.row][cell.col] = false;
+        AudioFX.merge();
+        addParts(cellCX(cell.col), cellCY(cell.row), '#8a5a2b', 14, 90);
+        toast('开垦成功，棋盘扩地！');
+      } else {
+        toast('需要洛阳铲（征兵 10% 概率掉落）');
+        AudioFX.warn();
+      }
+      return;
+    }
+    const u = G.board[cell.row][cell.col];
+    if (u) {
+      G.drag = { unit: u, from: 'board', x: p.x, y: p.y, moved: false };
+    }
+  }
+}
+
+function handleDrop(p) {
+  const d = G.drag; G.drag = null;
+  const u = d.unit;
+  const fromHand = d.from === 'hand';
+
+  // 出售区
+  if (inRect(p, BTN_SELL)) {
+    if (fromHand) { G.hand[d.fromIdx] = null; delete u.handSlot; } else removeFromBoard(u);
+    const v = unitValue(u);
+    G.buns += v;
+    AudioFX.coin();
+    addFloat(BTN_SELL.x + 32, BTN_SELL.y - 8, '+' + v, '#c9a227', true);
+    return;
+  }
+
+  // ===== 武将（两格）拖放 =====
+  if (u.isHero) {
+    const cell = pointToCell(p);
+    if (cell && isShelfCell(cell.col, cell.row) && !G.wasteland[cell.row][cell.col]) {
+      const row = cell.row;
+      // 武将只能放在同一架层（其左右格也需同为架层）
+      const lc = clamp(Math.min(cell.col, COLS - 2), 0, COLS - 2);
+      const tryCols = isShelfCell(lc, row) && isShelfCell(lc + 1, row) ? [lc] :
+        (isShelfCell(lc - 1, row) && isShelfCell(lc, row) ? [lc - 1] : []);
+      const oldCol = u.col, oldRow = u.row;
+      if (!fromHand) removeFromBoard(u);
+      let placed = false;
+      for (const c of tryCols) {
+        if (cellFree(c, row) && cellFree(c + 1, row)) { placeHeroOnBoard(u, c, row); placed = true; AudioFX.click(); break; }
+      }
+      if (!placed) {
+        if (fromHand) toast('武将需要同一架层横向两格空间！');
+        else placeHeroOnBoard(u, oldCol, oldRow);
+      } else if (fromHand) { G.hand[d.fromIdx] = null; delete u.handSlot; }
+      return;
+    }
+    if (!fromHand) {
+      const hi = pointToHand(p);
+      if (hi >= 0 && !G.hand[hi]) { removeFromBoard(u); placeInHand(u, hi); AudioFX.click(); }
+    }
+    return;
+  }
+
+  // ===== 单格单位拖放 =====
+  const cell = pointToCell(p);
+  if (cell && cellFree(cell.col, cell.row) === false && isShelfCell(cell.col, cell.row) && !G.wasteland[cell.row][cell.col]) {
+    const target = G.board[cell.row][cell.col];
+    if (target && target !== u) {
+      if (canMergeBase(u, target)) {
+        doMergeBase(u, target, cell.col, cell.row, fromHand ? d.fromIdx : undefined);
+        return;
+      }
+      if (target.isHero) return; // 不能与武将换位/覆盖
+      // 交换位置
+      if (fromHand) {
+        removeFromBoard(target);
+        G.hand[d.fromIdx] = null; delete u.handSlot;
+        placeOnBoard(u, cell.col, cell.row);
+        placeInHand(target, d.fromIdx);
+      } else {
+        const oc = u.col, or = u.row;
+        removeFromBoard(u); removeFromBoard(target);
+        placeOnBoard(target, oc, or);
+        placeOnBoard(u, cell.col, cell.row);
+      }
+      AudioFX.click();
+      scanHeroMerge();
+      return;
+    }
+  }
+  if (cell && cellFree(cell.col, cell.row)) {
+    if (fromHand) { G.hand[d.fromIdx] = null; delete u.handSlot; } else removeFromBoard(u);
+    placeOnBoard(u, cell.col, cell.row);
+    AudioFX.click();
+    scanHeroMerge(); // 落子后检查武将相邻合成
+    return;
+  }
+
+  // 棋盘单位拖回手牌
+  if (!fromHand) {
+    const hi = pointToHand(p);
+    if (hi >= 0 && !G.hand[hi]) { removeFromBoard(u); placeInHand(u, hi); AudioFX.click(); return; }
+  } else {
+    const hi = pointToHand(p);
+    if (hi >= 0 && hi !== d.fromIdx && !G.hand[hi]) {
+      G.hand[d.fromIdx] = null;
+      placeInHand(u, hi);
+      AudioFX.click();
+      return;
+    }
+  }
+  // 无效落点：自动回原位（数据未变）
+}
+
+// ---------- 路径模型（蛇形，按里程定位） ----------
+const PATH_SEGS = [];
+let PATH_LEN = 0;
+(function buildPath() {
+  for (let i = 0; i < WAYPOINTS.length - 1; i++) {
+    const [c1, r1] = WAYPOINTS[i], [c2, r2] = WAYPOINTS[i + 1];
+    const x1 = cellCX(c1), y1 = cellCY(r1), x2 = cellCX(c2), y2 = cellCY(r2);
+    const len = dist(x1, y1, x2, y2);
+    PATH_SEGS.push({ x1, y1, x2, y2, len, start: PATH_LEN });
+    PATH_LEN += len;
+  }
+})();
+function pathPos(d) { // 里程 → 坐标
+  for (const s of PATH_SEGS) {
+    if (d <= s.start + s.len) {
+      const k = clamp((d - s.start) / s.len, 0, 1);
+      return { x: s.x1 + (s.x2 - s.x1) * k, y: s.y1 + (s.y2 - s.y1) * k };
+    }
+  }
+  const s = PATH_SEGS[PATH_SEGS.length - 1];
+  return { x: s.x2, y: s.y2 };
+}
+
+// ---------- 波次 ----------
+function startWave() {
+  if (G.waveState !== 'prep') return;
+  G.wave++;
+  const comp = waveComp(G.mode, G.wave);
+  G.hpMul = comp.hpMul;
+  G.spawnQueue = comp.list;
+  G.spawnIdx = 0;
+  G.combatTime = 0;
+  G.waveState = 'combat';
+  const boss = comp.list.some(e => ENEMY_TYPES[e.type].boss);
+  banner(boss ? '⚠ 天公将军 · 张角来袭 ⚠' : '第 ' + G.wave + ' 波');
+  AudioFX.drum();
+}
+function spawnEnemy(item) {
+  const def = ENEMY_TYPES[item.type];
+  const boost = item.bossBoost || 1;
+  const hp = Math.round(def.hp * G.hpMul * boost);
+  G.enemies.push({
+    id: uid(), type: item.type, def,
+    dist: -rand(0, 10),
+    x: cellCX(SPAWN_CELL.col), y: cellCY(SPAWN_CELL.row),
+    hp, maxHp: hp,
+    speed: def.speed * CELL_SPEED,
+    stun: 0, slowT: 0, flash: 0,
+    skillTimer: def.boss ? 10 : 0,
+    bobSeed: rand(0, 6.28), dead: false,
+  });
+}
+
+// ---------- 伤害 ----------（killCredit 用于武将击杀升级）
+function damageEnemy(e, dmg, killCredit) {
+  if (e.dead) return;
+  if (e.def.armor) dmg = Math.max(1, dmg - e.def.armor);
+  e.hp -= dmg;
+  e.flash = 0.1;
+  addFloat(e.x + rand(-8, 8), e.y - 16 - (e.def.boss ? 16 : 0), fmtNum(dmg), '#fff');
+  if (e.hp <= 0) {
+    e.dead = true;
+    G.kills++;
+    G.buns += e.def.reward;
+    addParts(e.x, e.y, '#a33327', e.def.boss ? 30 : 10, e.def.boss ? 150 : 90);
+    addFloat(e.x, e.y - 28, '+' + e.def.reward, '#c9a227');
+    if (killCredit && killCredit.isHero) {
+      killCredit.kills++;
+      const th = [10, 30, 60];
+      if (killCredit.level <= 3 && killCredit.kills >= th[killCredit.level - 1]) {
+        killCredit.level++;
+        addFloat(unitCX(killCredit), unitCY(killCredit) - 40, '晋升 Lv' + killCredit.level + '!', '#c9a227', true);
+        addRing(unitCX(killCredit), unitCY(killCredit), '#c9a227', 70);
+      }
+    }
+    if (e.def.boss) { banner('击破张角！'); G.shake = Math.max(G.shake, 6); }
+    AudioFX.coin();
+  }
+}
+
+// ---------- 我方单位行为 ----------
+function liuBeiHaste(u) { // 刘备仁德光环：3格内攻速 +25%
+  if (u.isHero && u.hkey === 'liubei') return 1;
+  const ux = unitCX(u), uy = unitCY(u);
+  for (const o of G.units) {
+    if (o.isHero && o.hkey === 'liubei' && o.col !== undefined && o !== u &&
+        dist(ux, uy, unitCX(o), unitCY(o)) <= HEROES.liubei.range) return 1.25;
+  }
+  return 1;
+}
+function targetFront(u, ux, uy) { // 打离阿斗最近（里程最大）的敌人
+  let best = null, bestD = -1e9;
+  for (const e of G.enemies) {
+    if (e.dead) continue;
+    if (dist(ux, uy, e.x, e.y) <= u.range + (e.def.boss ? 16 : 0) && e.dist > bestD) { bestD = e.dist; best = e; }
+  }
+  return best;
+}
+function fireSkill(u) {
+  const def = HEROES[u.hkey];
+  const sk = def.skill;
+  const ux = unitCX(u), uy = unitCY(u);
+  const atk = heroAtk(u);
+  const alive = G.enemies.filter(e => !e.dead);
+  if (!alive.length) { u.skillTimer = 1; return; }
+  if (sk.type === 'qinjinqichu') { // 赵云：7 次随机突刺
+    for (let i = 0; i < 7; i++) {
+      const e = alive[irand(alive.length)];
+      G.projs.push({ x1: ux, y1: uy, x2: e.x, y2: e.y, t: -i * 0.06, dur: 0.12, color: '#e8e2d0', w: 4 });
+      damageEnemy(e, atk, u);
+    }
+    banner('【七进七出】');
+  } else if (sk.type === 'qinglong') { // 关羽：3格横扫 3×
+    addRing(ux, uy, '#35734a', 180);
+    for (const e of alive) if (dist(ux, uy, e.x, e.y) <= 180) damageEnemy(e, atk * 3, u);
+    banner('【青龙偃月】');
+  } else if (sk.type === 'dangyang') { // 张飞：全屏眩晕 2s
+    for (const e of alive) { e.stun = Math.max(e.stun, 2); addFloat(e.x, e.y - 30, '眩', '#e67e22'); }
+    G.shake = Math.max(G.shake, 7);
+    addRing(ux, uy, '#a83a2c', 260);
+    banner('【当阳断喝】');
+    AudioFX.gong();
+  } else if (sk.type === 'baibu') { // 黄忠：全屏箭雨 2×
+    for (const e of alive) {
+      G.projs.push({ x1: e.x - 30, y1: e.y - 60, x2: e.x, y2: e.y, t: 0, dur: 0.14, color: '#e8c766', w: 2 });
+      damageEnemy(e, atk * 2, u);
+    }
+    banner('【百步穿杨】');
+  } else if (sk.type === 'tieqi') { // 马超：全场 3× + 减速 3s
+    for (const e of alive) { damageEnemy(e, atk * 3, u); e.slowT = Math.max(e.slowT, 3); }
+    G.projs.push({ x1: -20, y1: 120, x2: W + 20, y2: 420, t: 0, dur: 0.35, color: 'rgba(138,90,43,0.5)', w: 22 });
+    banner('【铁骑踏阵】');
+  }
+  u.skillTimer = sk.cd;
+}
+function updateUnit(u, dt) {
+  u.flash = Math.max(0, u.flash - dt);
+  u.lungeT = Math.max(0, u.lungeT - dt);
+  const ux = unitCX(u), uy = unitCY(u);
+
+  if (u.kind === 'nong') { // 农产馒头
+    u.timer -= dt;
+    if (u.timer <= 0) {
+      u.timer = u.interval;
+      const v = farmOf(u.level);
+      G.buns += v;
+      addFloat(ux, uy - 34, '+' + v, '#c9a227');
+      addParts(ux, uy - 16, '#e8c766', 5, 40);
+      AudioFX.coin();
+    }
+    return;
+  }
+  if (u.isFrag) return;
+  if (u.isHero && u.hkey === 'liubei') return; // 刘备纯光环
+  if (u.atk <= 0) return;
+
+  // 武将技能
+  if (u.isHero && HEROES[u.hkey].skill) {
+    u.skillTimer -= dt;
+    if (u.skillTimer <= 0) { fireSkill(u); return; }
+  }
+  u.timer -= dt;
+  if (u.timer > 0) return;
+  const target = targetFront(u, ux, uy);
+  if (!target) { u.timer = 0.1; return; }
+  u.timer = u.interval / liuBeiHaste(u);
+  const atk = u.isHero ? heroAtk(u) : u.atk;
+  const ang = Math.atan2(target.y - uy, target.x - ux);
+  u.lungeT = 0.12; u.lungeDx = Math.cos(ang) * 6; u.lungeDy = Math.sin(ang) * 6;
+  const type = u.isHero ? (HEROES[u.hkey].range > 200 ? 'shoot' : 'melee') : BASE_UNITS[u.kind].type;
+
+  if (type === 'pierce') { // 枪：十字直线 2 格内所有敌人
+    let hit = 0;
+    for (const e of G.enemies) {
+      if (e.dead) continue;
+      const sameCol = Math.abs(e.x - ux) < 28 && Math.abs(e.y - uy) <= u.range + 16;
+      const sameRow = Math.abs(e.y - uy) < 28 && Math.abs(e.x - ux) <= u.range + 16;
+      if (sameCol || sameRow) { damageEnemy(e, atk); hit++; }
+    }
+    if (hit) {
+      G.projs.push({ x1: ux, y1: uy - u.range, x2: ux, y2: uy + u.range, t: 0, dur: 0.14, color: '#8a8578', w: 4 });
+      AudioFX.shoot();
+    }
+  } else if (type === 'shoot') { // 远程
+    G.projs.push({ x1: ux, y1: uy, x2: target.x, y2: target.y, t: 0, dur: 0.12, color: u.isHero ? '#e8c766' : '#5a4632', w: u.isHero ? 3 : 2 });
+    damageEnemy(target, atk, u);
+    AudioFX.shoot();
+  } else { // 近战
+    damageEnemy(target, atk, u);
+    addParts(target.x, target.y, '#666', 3, 50);
+    AudioFX.hit();
+  }
+}
+
+// ---------- 敌军行为（沿路径匀速，前后排队） ----------
+const QUEUE_GAP = 0.7 * PITCH; // 排队间距 0.7 格
+function updateEnemy(e, dt) {
+  e.flash = Math.max(0, e.flash - dt);
+  if (e.slowT > 0) e.slowT -= dt;
+  if (e.stun > 0) { e.stun -= dt; return; }
+  // Boss 技能：召唤
+  if (e.def.boss === 'summon2') {
+    e.skillTimer -= dt;
+    if (e.skillTimer <= 0) {
+      e.skillTimer = 10;
+      for (let i = 0; i < 2; i++) {
+        spawnEnemy({ type: 'zei' });
+        G.enemies[G.enemies.length - 1].dist = e.dist - 10 - i * 20;
+      }
+      addFloat(e.x, e.y - 40, '妖术!', '#8e44ad');
+    }
+  }
+  let nd = e.dist + e.speed * (e.slowT > 0 ? 0.5 : 1) * dt;
+  for (const o of G.enemies) { // 排队：不超过前车
+    if (o !== e && !o.dead && o.dist > e.dist) nd = Math.min(nd, o.dist - QUEUE_GAP);
+  }
+  e.dist = Math.max(nd, e.dist);
+  const p = pathPos(e.dist);
+  e.x = p.x; e.y = p.y;
+  // 到达终点
+  if (e.dist >= PATH_LEN - 6) {
+    e.dead = true;
+    if (e.def.boss) {
+      G.lives = 0;
+    } else {
+      G.lives--;
+      addFloat(ADOU_CELL ? cellCX(ADOU_CELL.col) : W / 2, cellCY(ADOU_CELL.row) - 50, '阿斗受伤！', '#a33327', true);
+    }
+    G.redFlash = 0.5; G.shake = Math.max(G.shake, 8);
+    AudioFX.hurt();
+    if (G.lives <= 0) {
+      endLose();
+    }
+  }
+}
+function endLose() {
+  G.scene = 'lose';
+  AudioFX.lose();
+  if (G.mode === 'endless' && G.wave > G.bestEndless) {
+    G.bestEndless = G.wave;
+    try { localStorage.setItem(SAVE_KEY, String(G.bestEndless)); } catch (e) { /* ignore */ }
+  }
+}
+
+// ---------- 主更新 ----------
+function update(dt) {
+  G.time += dt;
+  if (G.toast) { G.toast.t += dt; if (G.toast.t > 2.2) G.toast = null; }
+  if (G.banner) { G.banner.t += dt; if (G.banner.t > 2.0) G.banner = null; }
+  G.shake = Math.max(0, G.shake - dt * 30);
+  G.redFlash = Math.max(0, G.redFlash - dt);
+  for (const f of G.floats) f.t += dt;
+  G.floats = G.floats.filter(f => f.t < f.dur);
+  for (const p of G.parts) { p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 260 * dt; }
+  G.parts = G.parts.filter(p => p.t < p.dur);
+  for (const r of G.rings) r.t += dt;
+  G.rings = G.rings.filter(r => r.t < r.dur);
+  for (const p of G.projs) p.t += dt;
+  G.projs = G.projs.filter(p => p.t < p.dur);
+  if (G.choice) { G.choice.t -= dt; if (G.choice.t <= 0) resolveChoice(0); }
+
+  if (G.scene !== 'play' || G.paused) return;
+
+  if (G.waveState === 'prep') {
+    if (G.wave > 0) {
+      G.prepTimer -= dt;
+      if (G.prepTimer <= 0) startWave();
+    }
+  } else {
+    G.combatTime += dt;
+    while (G.spawnIdx < G.spawnQueue.length && G.spawnQueue[G.spawnIdx].delay <= G.combatTime) {
+      spawnEnemy(G.spawnQueue[G.spawnIdx]);
+      G.spawnIdx++;
+    }
+  }
+
+  for (const u of G.units.slice()) if (u.col !== undefined) updateUnit(u, dt);
+  for (const e of G.enemies.slice()) if (!e.dead) updateEnemy(e, dt);
+  G.enemies = G.enemies.filter(e => !e.dead);
+
+  if (G.waveState === 'combat' && G.spawnIdx >= G.spawnQueue.length && G.enemies.length === 0 && G.scene === 'play') {
+    const reward = 10 + G.wave;
+    G.buns += reward;
+    if (G.mode === 'map' && G.wave >= MAP_WAVES) {
+      G.scene = 'win';
+      AudioFX.win();
+    } else {
+      G.waveState = 'prep';
+      G.prepTimer = 8;
+      banner('第 ' + G.wave + ' 波已击退 · 犒赏 +' + reward);
+      AudioFX.coin();
+    }
+  }
+
+  if (G.auto) autoPlay(dt);
+}
+
+// ---------- 渲染 ----------
+let bgCanvas = null;
+function makeBackground() {
+  bgCanvas = document.createElement('canvas');
+  bgCanvas.width = W; bgCanvas.height = H;
+  const c = bgCanvas.getContext('2d');
+  c.fillStyle = '#f2ecdd'; // 宣纸米黄
+  c.fillRect(0, 0, W, H);
+  // 纸纹噪点
+  for (let i = 0; i < 2600; i++) {
+    c.fillStyle = 'rgba(120,100,70,' + rand(0.02, 0.07) + ')';
+    c.fillRect(rand(0, W), rand(0, H), rand(1, 2.4), rand(1, 2.4));
+  }
+  // 淡墨晕染
+  for (let i = 0; i < 22; i++) {
+    const g = c.createRadialGradient(0, 0, 0, 0, 0, rand(30, 110));
+    g.addColorStop(0, 'rgba(90,80,60,0.05)');
+    g.addColorStop(1, 'rgba(90,80,60,0)');
+    c.save();
+    c.translate(rand(0, W), rand(0, H));
+    c.fillStyle = g;
+    c.fillRect(-120, -120, 240, 240);
+    c.restore();
+  }
+  // 底部墨草
+  c.strokeStyle = 'rgba(50,60,40,0.35)';
+  c.lineWidth = 1.6;
+  for (let i = 0; i < 26; i++) {
+    const x = rand(0, W), y = rand(BOARD_B + 10, H - 100);
+    c.beginPath();
+    c.moveTo(x, y);
+    c.quadraticCurveTo(x + rand(-6, 6), y - rand(6, 14), x + rand(-10, 10), y - rand(10, 20));
+    c.stroke();
+  }
+  c.strokeStyle = 'rgba(60,50,35,0.5)';
+  c.lineWidth = 2;
+  c.beginPath(); c.moveTo(0, TOPBAR_H + 4); c.lineTo(W, TOPBAR_H + 4); c.stroke();
+}
+
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawBoard() {
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const x = cellX(c), y = cellY(r);
+      if (isAdouCell(c, r)) continue; // 阿斗单独画
+      if (isPathCell(c, r)) {
+        // 路径格：深棕土路
+        ctx.fillStyle = '#8a6f4d';
+        ctx.fillRect(x - GAP / 2, y - GAP / 2, CELL + GAP, CELL + GAP);
+        ctx.fillStyle = '#7a6042';
+        ctx.fillRect(x, y, CELL, CELL);
+        // 土路纹理
+        ctx.fillStyle = 'rgba(60,45,28,0.25)';
+        for (let i = 0; i < 3; i++) ctx.fillRect(x + rand(4, CELL - 8), y + rand(4, CELL - 8), 3, 3);
+      } else if (isShelfCell(c, r)) {
+        if (G.wasteland[r][c]) {
+          // 荒地：灰暗 + 裂纹
+          ctx.fillStyle = 'rgba(112,104,92,0.6)';
+          rr(x, y, CELL, CELL, 8); ctx.fill();
+          ctx.strokeStyle = 'rgba(60,54,46,0.7)';
+          ctx.lineWidth = 1.5;
+          rr(x + 1, y + 1, CELL - 2, CELL - 2, 7); ctx.stroke();
+          ctx.strokeStyle = 'rgba(60,54,46,0.45)';
+          ctx.beginPath();
+          ctx.moveTo(x + 10, y + 14); ctx.lineTo(x + 24, y + 28); ctx.lineTo(x + 18, y + 44);
+          ctx.moveTo(x + 40, y + 8); ctx.lineTo(x + 32, y + 26); ctx.lineTo(x + 44, y + 42);
+          ctx.stroke();
+          ctx.fillStyle = 'rgba(240,230,205,0.75)';
+          ctx.font = 'bold 15px ' + FONT_KAI;
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillText('垦', x + CELL / 2, y + CELL / 2);
+        } else {
+          ctx.fillStyle = 'rgba(250,245,232,0.55)';
+          rr(x, y, CELL, CELL, 8); ctx.fill();
+          ctx.strokeStyle = 'rgba(74,64,54,0.4)';
+          ctx.lineWidth = 1.5;
+          rr(x + 1, y + 1, CELL - 2, CELL - 2, 7); ctx.stroke();
+        }
+      }
+    }
+  }
+  // 出生草丛
+  const sx = cellX(SPAWN_CELL.col), sy = cellY(SPAWN_CELL.row);
+  ctx.fillStyle = 'rgba(70,100,55,0.55)';
+  rr(sx + 2, sy + 2, CELL - 4, CELL - 4, 8); ctx.fill();
+  ctx.fillStyle = '#3f5c2e';
+  ctx.font = 'bold 20px ' + FONT_KAI;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('草', sx + CELL / 2, sy + CELL / 2);
+  // 阿斗（终点特殊格）
+  drawAdou();
+  // 棋子
+  for (const u of G.units) {
+    if (u.col === undefined) continue;
+    const w = u.isHero ? 2 * CELL + GAP : CELL;
+    const x = cellX(u.col), y = cellY(u.row);
+    if (G.drag && G.drag.unit === u) { drawTile(x, y, w, CELL, u, 0.3); continue; }
+    let dx = 0, dy = 0;
+    if (u.lungeT > 0) { const k = u.lungeT / 0.12; dx = u.lungeDx * k; dy = u.lungeDy * k; }
+    dy += Math.sin(G.time * 2 + u.bobSeed) * 1.2;
+    drawTile(x + dx, y + dy, w, CELL, u);
+    // 刘备光环
+    if (u.isHero && u.hkey === 'liubei') {
+      ctx.strokeStyle = 'rgba(47,110,165,0.25)';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(unitCX(u), unitCY(u), HEROES.liubei.range, 0, 6.29); ctx.stroke();
+    }
+  }
+}
+
+function drawTile(x, y, w, h, u, alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha === undefined ? 1 : alpha;
+  ctx.fillStyle = 'rgba(0,0,0,0.18)';
+  rr(x + 2, y + 4, w, h, 8); ctx.fill();
+  ctx.fillStyle = '#faf5e8';
+  rr(x, y, w, h, 8); ctx.fill();
+  let border = '#4a4036';
+  if (u) {
+    if (u.isHero) border = HEROES[u.hkey].color;
+    else if (u.isFrag) border = fragColor(u.fkey);
+  }
+  ctx.lineWidth = u && u.isHero ? 3 : 2;
+  ctx.strokeStyle = border;
+  rr(x + 1, y + 1, w - 2, h - 2, 7); ctx.stroke();
+  if (u && u.isHero) {
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(200,160,40,0.7)';
+    rr(x + 4, y + 4, w - 8, h - 8, 5); ctx.stroke();
+  }
+  if (u) {
+    ctx.fillStyle = u.isHero ? HEROES[u.hkey].color : (u.isFrag ? fragColor(u.fkey) : '#262019');
+    if (u.isFrag) ctx.globalAlpha *= 0.85;
+    const ch = unitChar(u);
+    const fs = u.isHero ? h * 0.4 : h * 0.48;
+    ctx.font = 'bold ' + fs + 'px ' + FONT_KAI;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(ch, x + w / 2, y + h / 2 + 2);
+    ctx.globalAlpha = alpha === undefined ? 1 : alpha;
+    // 等级角标
+    const lv = u.isHero ? u.level : (!u.isFrag ? u.level : 0);
+    if (lv > 0 && (u.isHero || !u.isFrag)) {
+      ctx.fillStyle = u.isHero ? '#8a6d1f' : '#6b5d4a';
+      ctx.beginPath(); ctx.arc(x + w - 9, y + 9, 7.5, 0, 6.29); ctx.fill();
+      ctx.fillStyle = '#faf5e8';
+      ctx.font = 'bold ' + (lv >= 10 ? 7.5 : 10) + 'px ' + FONT_KAI;
+      ctx.fillText(String(lv), x + w - 9, y + 9.5);
+    }
+    // 落单碎片提示
+    if (u.isFrag) {
+      ctx.fillStyle = 'rgba(100,90,75,0.7)';
+      ctx.font = '9px ' + FONT_KAI;
+      ctx.fillText('待', x + 9, y + 10);
+    }
+    // 武将技能就绪微光
+    if (u.isHero && HEROES[u.hkey].skill && u.skillTimer <= 1) {
+      ctx.strokeStyle = 'rgba(220,180,60,' + (0.4 + 0.3 * Math.sin(G.time * 6)) + ')';
+      ctx.lineWidth = 2;
+      rr(x + 2, y + 2, w - 4, h - 4, 6); ctx.stroke();
+    }
+    if (u.flash > 0) {
+      ctx.fillStyle = 'rgba(255,255,255,' + u.flash * 6 + ')';
+      rr(x, y, w, h, 8); ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function drawEnemies() {
+  for (const e of G.enemies) {
+    const s = 34 * e.def.scale;
+    const bob = Math.sin(G.time * 6 + e.bobSeed) * (e.stun > 0 ? 0 : 1.6);
+    const y = e.y - s / 2 + bob;
+    ctx.save();
+    if (e.stun > 0) ctx.globalAlpha = 0.55;
+    // 血条
+    const bw = Math.max(26, s);
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(e.x - bw / 2, y - 8, bw, 4);
+    ctx.fillStyle = e.slowT > 0 ? '#3e7cb1' : (e.def.boss ? '#e74c3c' : '#c0392b');
+    ctx.fillRect(e.x - bw / 2, y - 8, bw * clamp(e.hp / e.maxHp, 0, 1), 4);
+    // 字
+    ctx.font = 'bold ' + s * 0.9 + 'px ' + FONT_KAI;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    if (e.def.boss) {
+      ctx.strokeStyle = '#c9a227';
+      ctx.lineWidth = 3;
+      ctx.strokeText(e.def.char, e.x, e.y + bob);
+    } else {
+      ctx.strokeStyle = 'rgba(60,10,5,0.9)';
+      ctx.lineWidth = 3;
+      ctx.strokeText(e.def.char, e.x, e.y + bob);
+    }
+    ctx.fillStyle = e.flash > 0 ? '#ff9a8a' : '#b03a2e';
+    ctx.fillText(e.def.char, e.x, e.y + bob);
+    if (e.def.boss) {
+      ctx.font = 'bold 12px ' + FONT_KAI;
+      ctx.fillStyle = '#7a1f14';
+      ctx.fillText('天公将军·张角', e.x, y - 16);
+    }
+    if (e.stun > 0) {
+      ctx.font = 'bold 12px ' + FONT_KAI;
+      ctx.fillStyle = '#e67e22';
+      ctx.fillText('眩', e.x + s / 2, y);
+    }
+    ctx.restore();
+  }
+}
+
+function drawAdou() {
+  const x = cellX(ADOU_CELL.col), y = cellY(ADOU_CELL.row);
+  const cx = x + CELL / 2, cy = y + CELL / 2;
+  const endDist = PATH_LEN;
+  const danger = G.enemies.some(e => endDist - e.dist < 220);
+  const pulse = danger ? Math.sin(G.time * 10) * 2 : Math.sin(G.time * 2) * 1;
+  ctx.save();
+  ctx.translate(cx, cy + pulse);
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.beginPath(); ctx.ellipse(0, CELL / 2 + 2, 24, 6, 0, 0, 6.29); ctx.fill();
+  ctx.fillStyle = '#f6efdd';
+  rr(-CELL / 2, -CELL / 2, CELL, CELL, 12); ctx.fill();
+  ctx.strokeStyle = danger ? '#c0392b' : '#b8901f';
+  ctx.lineWidth = 3;
+  rr(-CELL / 2 + 1, -CELL / 2 + 1, CELL - 2, CELL - 2, 11); ctx.stroke();
+  ctx.fillStyle = danger ? '#c0392b' : '#262019';
+  ctx.font = 'bold 30px ' + FONT_KAI;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('斗', 0, 1);
+  ctx.restore();
+  if (danger && G.scene === 'play') {
+    ctx.fillStyle = 'rgba(192,57,43,' + (0.6 + 0.4 * Math.sin(G.time * 10)) + ')';
+    ctx.font = 'bold 20px ' + FONT_XING;
+    ctx.textAlign = 'center';
+    ctx.fillText('危', cx - 40, cy - 16);
+  }
+}
+
+function drawTopBar() {
+  ctx.fillStyle = 'rgba(40,32,22,0.85)';
+  ctx.fillRect(0, 0, W, TOPBAR_H);
+  // 暂停
+  ctx.fillStyle = 'rgba(250,245,232,0.15)';
+  rr(BTN_PAUSE.x, BTN_PAUSE.y, BTN_PAUSE.w, BTN_PAUSE.h, 7); ctx.fill();
+  ctx.fillStyle = '#efe6d3';
+  ctx.fillRect(BTN_PAUSE.x + 10, BTN_PAUSE.y + 8, 4, 18);
+  ctx.fillRect(BTN_PAUSE.x + 20, BTN_PAUSE.y + 8, 4, 18);
+  // 馒头
+  ctx.fillStyle = '#f3e9d2';
+  ctx.beginPath(); ctx.arc(64, 23, 11, 0, 6.29); ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,0,0.12)';
+  ctx.beginPath(); ctx.arc(64, 19, 11, 3.4, 6.0); ctx.fill();
+  ctx.fillStyle = '#e8b93c';
+  ctx.font = 'bold 18px ' + FONT_KAI;
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText(fmtNum(G.buns), 79, 24);
+  // 地图名 + 波次
+  ctx.fillStyle = '#e8dcc0';
+  ctx.font = 'bold 19px ' + FONT_XING;
+  ctx.textAlign = 'center';
+  const mapName = G.mode === 'map' ? '巨 鹿' : '无尽沙场';
+  const wtxt = G.mode === 'map' ? '第 ' + Math.max(1, G.wave) + '/' + MAP_WAVES + ' 波' : '第 ' + Math.max(1, G.wave) + ' 波';
+  ctx.fillText(mapName + ' · ' + wtxt, W / 2, 23);
+  // 阿斗红心
+  for (let i = 0; i < 3; i++) {
+    ctx.font = '17px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.globalAlpha = i < G.lives ? 1 : 0.25;
+    ctx.fillStyle = '#e05252';
+    ctx.fillText('♥', 388 + i * 17, 24);
+    ctx.globalAlpha = 1;
+  }
+  // 声音
+  ctx.fillStyle = 'rgba(250,245,232,0.15)';
+  rr(BTN_SOUND.x, BTN_SOUND.y, BTN_SOUND.w, BTN_SOUND.h, 7); ctx.fill();
+  ctx.fillStyle = '#efe6d3';
+  ctx.font = '17px sans-serif';
+  ctx.fillText(G.muted ? '🔇' : '🔊', BTN_SOUND.x + 17, BTN_SOUND.y + 18);
+}
+
+function drawHand() {
+  // 状态行
+  ctx.fillStyle = '#6b5d4a';
+  ctx.font = 'bold 14px ' + FONT_KAI;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const statTxt = G.waveState === 'combat'
+    ? '残敌 ' + G.enemies.length + ' · 击杀 ' + G.kills
+    : (G.wave === 0 ? '布阵后点击「开战」' : '下一波将至，抓紧布阵');
+  ctx.fillText(statTxt, W / 2, 622);
+  // 兵营
+  for (let i = 0; i < HAND_N; i++) {
+    const r = handSlotRect(i);
+    ctx.fillStyle = 'rgba(120,95,60,0.15)';
+    rr(r.x, r.y, r.w, r.h, 8); ctx.fill();
+    ctx.strokeStyle = 'rgba(74,64,54,0.5)';
+    ctx.lineWidth = 1.5;
+    rr(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 7); ctx.stroke();
+    const u = G.hand[i];
+    if (u) {
+      const isDrag = G.drag && G.drag.unit === u;
+      drawTile(r.x + 3, r.y + 4, r.w - 6, r.w - 6, u, isDrag ? 0.3 : 1);
+    }
+  }
+  ctx.fillStyle = '#6b5d4a';
+  ctx.font = '12px ' + FONT_KAI;
+  ctx.fillText('兵营（再征兵即刷新）', W / 2, HAND_Y + HAND_H + 2);
+  // 征兵按钮
+  const afford = G.buns >= RECRUIT_COST;
+  ctx.fillStyle = afford ? '#a33327' : '#5c4a42';
+  rr(BTN_RECRUIT.x, BTN_RECRUIT.y, BTN_RECRUIT.w, BTN_RECRUIT.h, 10); ctx.fill();
+  ctx.strokeStyle = '#e8dcc0'; ctx.lineWidth = 2;
+  rr(BTN_RECRUIT.x + 2, BTN_RECRUIT.y + 2, BTN_RECRUIT.w - 4, BTN_RECRUIT.h - 4, 8); ctx.stroke();
+  ctx.fillStyle = '#f6efdd';
+  ctx.font = 'bold 24px ' + FONT_KAI;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('征 兵', BTN_RECRUIT.x + BTN_RECRUIT.w / 2, BTN_RECRUIT.y + 22);
+  ctx.font = 'bold 13px ' + FONT_KAI;
+  ctx.fillText('馒头 ×20 · 五连', BTN_RECRUIT.x + BTN_RECRUIT.w / 2, BTN_RECRUIT.y + 46);
+  // 铲子库存
+  ctx.fillStyle = '#8a5a2b';
+  ctx.font = 'bold 14px ' + FONT_KAI;
+  ctx.textAlign = 'left';
+  ctx.fillText('⛏ ×' + G.shovels, BTN_RECRUIT.x + 2, BTN_RECRUIT.y - 8);
+  // 出售区
+  ctx.fillStyle = 'rgba(120,95,60,0.15)';
+  rr(BTN_SELL.x, BTN_SELL.y, BTN_SELL.w, BTN_SELL.h, 8); ctx.fill();
+  ctx.strokeStyle = 'rgba(200,160,60,0.7)';
+  ctx.lineWidth = 1.5;
+  rr(BTN_SELL.x + 1, BTN_SELL.y + 1, BTN_SELL.w - 2, BTN_SELL.h - 2, 7); ctx.stroke();
+  ctx.fillStyle = '#c9a227';
+  ctx.font = 'bold 20px ' + FONT_KAI;
+  ctx.textAlign = 'center';
+  ctx.fillText('售', BTN_SELL.x + BTN_SELL.w / 2, BTN_SELL.y + BTN_SELL.h / 2);
+}
+
+function drawFightButton() {
+  if (G.scene !== 'play' || G.waveState !== 'prep' || G.paused) return;
+  const b = BTN_FIGHT;
+  const pulse = 1 + Math.sin(G.time * 4) * 0.03;
+  ctx.save();
+  ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
+  ctx.scale(pulse, pulse);
+  ctx.fillStyle = 'rgba(163,51,39,0.92)';
+  rr(-b.w / 2, -b.h / 2, b.w, b.h, 12); ctx.fill();
+  ctx.strokeStyle = '#e8dcc0'; ctx.lineWidth = 2.5;
+  rr(-b.w / 2 + 3, -b.h / 2 + 3, b.w - 6, b.h - 6, 9); ctx.stroke();
+  ctx.fillStyle = '#f6efdd';
+  ctx.font = 'bold 24px ' + FONT_XING;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(G.wave === 0 ? '开 战' : '迎战第 ' + (G.wave + 1) + ' 波', 0, -7);
+  ctx.font = 'bold 12px ' + FONT_KAI;
+  ctx.fillText(G.wave === 0 ? '（先征兵布阵，再点此开战）' : '自动开战 ' + Math.ceil(G.prepTimer) + 's', 0, 16);
+  ctx.restore();
+}
+
+function drawEffects() {
+  for (const p of G.projs) {
+    if (p.t < 0) continue;
+    const k = p.t / p.dur;
+    ctx.strokeStyle = p.color;
+    ctx.globalAlpha = 1 - k * 0.6;
+    ctx.lineWidth = p.w || 2;
+    ctx.beginPath();
+    const mx = p.x1 + (p.x2 - p.x1) * k, my = p.y1 + (p.y2 - p.y1) * k;
+    ctx.moveTo(mx - (p.x2 - p.x1) * 0.25, my - (p.y2 - p.y1) * 0.25);
+    ctx.lineTo(mx, my);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+  for (const r of G.rings) {
+    const k = r.t / r.dur;
+    ctx.strokeStyle = r.color;
+    ctx.globalAlpha = 1 - k;
+    ctx.lineWidth = 3 * (1 - k) + 1;
+    ctx.beginPath(); ctx.arc(r.x, r.y, 10 + k * r.maxR, 0, 6.29); ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+  for (const p of G.parts) {
+    ctx.globalAlpha = 1 - p.t / p.dur;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.29); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+  for (const f of G.floats) {
+    const k = f.t / f.dur;
+    ctx.globalAlpha = 1 - k * k;
+    ctx.font = 'bold ' + (f.big ? 20 : 13) + 'px ' + FONT_KAI;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.strokeStyle = 'rgba(0,0,0,0.7)';
+    ctx.lineWidth = 3;
+    const y = f.y - k * 32;
+    ctx.strokeText(f.txt, f.x, y);
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.txt, f.x, y);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawChoiceBar() {
+  if (!G.choice) return;
+  const frag = G.choice.frag;
+  if (frag.col === undefined) { G.choice = null; return; }
+  const bx = clamp(unitCX(frag) - 110, 10, W - 230);
+  const by = Math.max(cellY(frag.row) - 52, TOPBAR_H + 6);
+  ctx.fillStyle = 'rgba(30,24,16,0.9)';
+  rr(bx - 6, by - 6, 226, 52, 8); ctx.fill();
+  for (let i = 0; i < G.choice.opts.length; i++) {
+    const o = G.choice.opts[i];
+    const r = { x: bx + i * 116, y: by, w: 108, h: 40 };
+    ctx.fillStyle = HEROES[o.hkey].gold ? '#8a6d1f' : '#5a4470';
+    rr(r.x, r.y, r.w, r.h, 7); ctx.fill();
+    ctx.strokeStyle = '#e8dcc0'; ctx.lineWidth = 1.5;
+    rr(r.x + 1, r.y + 1, r.w - 2, r.h - 2, 6); ctx.stroke();
+    ctx.fillStyle = '#f6efdd';
+    ctx.font = 'bold 17px ' + FONT_KAI;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('合成' + HEROES[o.hkey].name, r.x + r.w / 2, r.y + 14);
+    ctx.font = '10px ' + FONT_KAI;
+    ctx.fillText(HEROES[o.hkey].gold ? '金色' : '紫色', r.x + r.w / 2, r.y + 30);
+  }
+  // 倒计时条
+  ctx.fillStyle = '#c9a227';
+  ctx.fillRect(bx - 6, by + 48, 226 * clamp(G.choice.t / 1.6, 0, 1), 3);
+}
+
+function drawBannerToast() {
+  if (G.banner) {
+    const k = G.banner.t;
+    const a = k < 0.25 ? k / 0.25 : (k > 1.6 ? Math.max(0, 1 - (k - 1.6) / 0.4) : 1);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = 'rgba(30,24,16,0.75)';
+    rr(W / 2 - 170, BOARD_Y + 8, 340, 50, 10); ctx.fill();
+    ctx.fillStyle = '#f0e6cc';
+    ctx.font = 'bold 24px ' + FONT_XING;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(G.banner.txt, W / 2, BOARD_Y + 34);
+    ctx.globalAlpha = 1;
+  }
+  if (G.toast) {
+    const k = G.toast.t;
+    const a = k < 0.2 ? k / 0.2 : (k > 1.8 ? Math.max(0, 1 - (k - 1.8) / 0.4) : 1);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = 'rgba(30,24,16,0.8)';
+    rr(W / 2 - 165, BOARD_B + 8, 330, 32, 8); ctx.fill();
+    ctx.fillStyle = '#e8dcc0';
+    ctx.font = 'bold 14px ' + FONT_KAI;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(G.toast.txt, W / 2, BOARD_B + 25);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawDrag() {
+  if (!G.drag) return;
+  const u = G.drag.unit;
+  const cell = pointToCell({ x: G.drag.x, y: G.drag.y });
+  if (cell && isShelfCell(cell.col, cell.row) && !G.wasteland[cell.row][cell.col]) {
+    if (u.isHero) {
+      const lc = clamp(Math.min(cell.col, COLS - 2), 0, COLS - 2);
+      ctx.strokeStyle = '#4a7cb1';
+      ctx.lineWidth = 3;
+      rr(cellX(lc) - 2, cellY(cell.row) - 2, 2 * CELL + GAP + 4, CELL + 4, 10);
+      ctx.stroke();
+    } else {
+      const t = G.board[cell.row][cell.col];
+      ctx.strokeStyle = t && canMergeBase(u, t) ? '#c9a227' : '#4a7cb1';
+      ctx.lineWidth = 3;
+      rr(cellX(cell.col) - 2, cellY(cell.row) - 2, CELL + 4, CELL + 4, 10);
+      ctx.stroke();
+    }
+  }
+  if (u.isHero) {
+    drawTile(G.drag.x - (2 * CELL + GAP) / 2, G.drag.y - CELL / 2 - 8, 2 * CELL + GAP, CELL, u, 0.92);
+  } else {
+    const s = CELL + 4;
+    drawTile(G.drag.x - s / 2, G.drag.y - s / 2 - 8, s, s, u, 0.92);
+  }
+}
+
+function drawScrollPanel(title, lines, btn1, btn2) {
+  ctx.fillStyle = 'rgba(20,15,10,0.72)';
+  ctx.fillRect(0, 0, W, H);
+  const sx = 40, sy = 210, sw = W - 80, sh = 470;
+  ctx.fillStyle = '#f3ead6';
+  rr(sx, sy, sw, sh, 8); ctx.fill();
+  ctx.strokeStyle = '#6b5233'; ctx.lineWidth = 3;
+  rr(sx, sy, sw, sh, 8); ctx.stroke();
+  ctx.fillStyle = '#7a5c36';
+  rr(sx - 14, sy - 12, 16, sh + 24, 7); ctx.fill();
+  rr(sx + sw - 2, sy - 12, 16, sh + 24, 7); ctx.fill();
+  ctx.fillStyle = '#5c4527';
+  rr(sx - 18, sy - 18, 24, 12, 5); ctx.fill();
+  rr(sx - 18, sy + sh + 6, 24, 12, 5); ctx.fill();
+  rr(sx + sw - 6, sy - 18, 24, 12, 5); ctx.fill();
+  rr(sx + sw - 6, sy + sh + 6, 24, 12, 5); ctx.fill();
+  ctx.fillStyle = '#3a2c1a';
+  ctx.font = 'bold 40px ' + FONT_XING;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(title, W / 2, sy + 62);
+  let y = sy + 126;
+  for (const ln of lines) {
+    ctx.font = (ln.big ? 'bold 24px ' : 'bold 16px ') + FONT_KAI;
+    ctx.fillStyle = ln.color || '#4a3a26';
+    ctx.fillText(ln.txt, W / 2, y);
+    y += ln.gap || 34;
+  }
+  const [b1, b2] = resultButtons();
+  ctx.fillStyle = '#a33327';
+  rr(b1.x, b1.y, b1.w, b1.h, 10); ctx.fill();
+  ctx.strokeStyle = '#e8dcc0'; ctx.lineWidth = 2;
+  rr(b1.x + 2, b1.y + 2, b1.w - 4, b1.h - 4, 8); ctx.stroke();
+  ctx.fillStyle = '#f6efdd';
+  ctx.font = 'bold 23px ' + FONT_XING;
+  ctx.fillText(btn1, W / 2, b1.y + 30);
+  if (btn2) {
+    ctx.fillStyle = '#4a4036';
+    rr(b2.x, b2.y, b2.w, b2.h, 10); ctx.fill();
+    ctx.fillStyle = '#e8dcc0';
+    ctx.font = 'bold 19px ' + FONT_XING;
+    ctx.fillText(btn2, W / 2, b2.y + 26);
+  }
+}
+
+function drawTitle() {
+  ctx.fillStyle = 'rgba(30,24,16,0.42)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#f3ead6';
+  ctx.font = 'bold 56px ' + FONT_XING;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.strokeStyle = 'rgba(30,20,10,0.8)';
+  ctx.lineWidth = 6;
+  ctx.strokeText('单骑救主', W / 2, 210);
+  ctx.fillText('单骑救主', W / 2, 210);
+  ctx.font = 'bold 21px ' + FONT_KAI;
+  ctx.fillStyle = '#d8c9a8';
+  ctx.fillText('—— 汉字塔防 · 长坂坡前护阿斗 ——', W / 2, 268);
+  ctx.font = '15px ' + FONT_KAI;
+  ctx.fillStyle = '#e8dcc0';
+  const tips = [
+    '「征兵」20馒头抽5块字块，再次征兵旧牌刷新',
+    '相同字块无限合成升级，名将单字相邻自动成将',
+    '曹军沿蛇形走廊进犯，守住十波，誓死保卫阿斗！',
+  ];
+  tips.forEach((t, i) => ctx.fillText(t, W / 2, 366 + i * 30));
+  for (const b of titleButtons()) {
+    const pulse = b.key === 'map' ? 1 + Math.sin(G.time * 3) * 0.03 : 1;
+    ctx.save();
+    ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
+    ctx.scale(pulse, pulse);
+    ctx.fillStyle = b.key === 'map' ? '#a33327' : '#4a4036';
+    rr(-b.w / 2, -b.h / 2, b.w, b.h, 12); ctx.fill();
+    ctx.strokeStyle = '#e8dcc0'; ctx.lineWidth = 2;
+    rr(-b.w / 2 + 2, -b.h / 2 + 2, b.w - 4, b.h - 4, 10); ctx.stroke();
+    ctx.fillStyle = '#f6efdd';
+    ctx.font = 'bold ' + (b.key === 'map' ? 28 : 22) + 'px ' + FONT_XING;
+    ctx.fillText(b.label, 0, 2);
+    ctx.restore();
+  }
+  ctx.font = '13px ' + FONT_KAI;
+  ctx.fillStyle = 'rgba(232,220,192,0.65)';
+  ctx.fillText('阿斗瑟瑟发抖，赵云何在？', W / 2, 706);
+  if (G.bestEndless > 0) {
+    ctx.fillStyle = '#c9a227';
+    ctx.font = 'bold 14px ' + FONT_KAI;
+    ctx.fillText('无尽最高纪录：第 ' + G.bestEndless + ' 波', W / 2, 676);
+  }
+}
+
+function drawWin() {
+  drawScrollPanel('巨鹿大捷', [
+    { txt: '十波曹军尽数溃退，阿斗无恙！', big: true, gap: 48 },
+    { txt: '击杀 ' + G.kills + ' · 剩余馒头 ' + fmtNum(G.buns) + ' · 阿斗 ' + G.lives + ' 心', gap: 40 },
+    { txt: '云梦泽、长坂坡将于下期开放', color: '#8a5a2b', gap: 40 },
+    { txt: '挑战无尽模式，冲击更高波次！', color: '#6b5d4a', gap: 40 },
+  ], '无尽模式', '返回主页');
+}
+function drawLose() {
+  const lines = G.mode === 'endless'
+    ? [
+      { txt: '坚守到第 ' + G.wave + ' 波，曹军势大……', big: true, gap: 48 },
+      { txt: '历史最高：第 ' + G.bestEndless + ' 波', color: '#c9a227', gap: 44 },
+      { txt: '近战贴走廊，弓手放中央，多养农聚馒头', color: '#6b5d4a', gap: 40 },
+    ]
+    : [
+      { txt: '防线告破，阿斗落入曹营……', big: true, gap: 48 },
+      { txt: '坚守到第 ' + G.wave + ' 波 · 击杀 ' + G.kills, color: '#7a1f14', gap: 44 },
+      { txt: '近战贴走廊，弓手放中央，多养农聚馒头', color: '#6b5d4a', gap: 40 },
+    ];
+  drawScrollPanel('阿斗被掳', lines, '重整旗鼓', '返回主页');
+}
+function drawPaused() {
+  ctx.fillStyle = 'rgba(20,15,10,0.65)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#f3ead6';
+  ctx.font = 'bold 44px ' + FONT_XING;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('暂 停', W / 2, H / 2 - 20);
+  ctx.font = 'bold 17px ' + FONT_KAI;
+  ctx.fillText('点击左上角继续', W / 2, H / 2 + 30);
+}
+
+// ---------- 主渲染 ----------
+function render() {
+  ctx.save();
+  if (G.shake > 0) ctx.translate(rand(-G.shake, G.shake) * 0.5, rand(-G.shake, G.shake) * 0.5);
+  if (bgCanvas) ctx.drawImage(bgCanvas, 0, 0);
+  if (G.scene === 'title') {
+    drawTitle();
+    ctx.restore();
+    return;
+  }
+  drawBoard();
+  drawEnemies();
+  drawEffects();
+  drawTopBar();
+  drawHand();
+  drawFightButton();
+  drawBannerToast();
+  drawChoiceBar();
+  drawDrag();
+  if (G.redFlash > 0) {
+    ctx.fillStyle = 'rgba(180,30,20,' + G.redFlash * 0.5 + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+  ctx.restore();
+  if (G.paused && G.scene === 'play') drawPaused();
+  if (G.scene === 'win') drawWin();
+  if (G.scene === 'lose') drawLose();
+}
+
+// ---------- 自动调试模式（?auto=1） ----------
+let autoTimer = 0;
+function autoSell(u) { // 机器人甩卖
+  if (u.col !== undefined) removeFromBoard(u);
+  else if (u.handSlot !== undefined) { G.hand[u.handSlot] = null; delete u.handSlot; }
+  G.buns += unitValue(u);
+}
+function autoPlay(dt) {
+  autoTimer -= dt;
+  if (autoTimer > 0) return;
+  autoTimer = 0.15;
+  for (let i = 0; i < HAND_N; i++) {
+    const u = G.hand[i];
+    if (!u) continue;
+    if (u.isHero) {
+      let placed = false;
+      for (let r = ROWS - 1; r >= 0 && !placed; r--) for (let c = 0; c < COLS - 1 && !placed; c++) {
+        if (cellFree(c, r) && cellFree(c + 1, r)) { G.hand[i] = null; delete u.handSlot; placeHeroOnBoard(u, c, r); placed = true; }
+      }
+      continue; // 武将永不卖
+    }
+    // 棋盘已满时优先与盘上同级单位合并
+    let done = false;
+    if (!firstFreeCell()) {
+      for (const b of G.units.slice()) {
+        if (b.col !== undefined && canMergeBase(u, b)) {
+          G.hand[i] = null; delete u.handSlot;
+          doMergeBase(u, b, b.col, b.row);
+          done = true; break;
+        }
+      }
+    }
+    if (done) continue;
+    const cell = firstFreeCell();
+    if (cell) {
+      G.hand[i] = null; delete u.handSlot;
+      placeOnBoard(u, cell.col, cell.row);
+      scanHeroMerge();
+    } else if (!u.isFrag) {
+      autoSell(u); // 满了就卖基础兵保经济
+    }
+  }
+  if (G.choice) resolveChoice(0);
+  // 棋盘被落单碎片塞满时卖掉无配对的碎片腾位
+  if (!firstFreeCell()) {
+    for (const u of G.units.slice()) {
+      if (!u.isFrag || u.col === undefined) continue;
+      const hasMate = G.units.some(o => o !== u && o.isFrag && FRAGS[u.fkey].mates[o.fkey]) ||
+        G.hand.some(o => o && o.isFrag && FRAGS[u.fkey].mates[o.fkey]);
+      if (!hasMate) { autoSell(u); break; }
+    }
+  }
+  // 合并一对
+  outer:
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const a = G.board[r][c];
+    if (!a || a.col !== c || a.row !== r) continue;
+    for (let r2 = 0; r2 < ROWS; r2++) for (let c2 = 0; c2 < COLS; c2++) {
+      const b = G.board[r2][c2];
+      if (b && b !== a && b.col === c2 && b.row === r2 && canMergeBase(a, b)) { doMergeBase(a, b, c2, r2); break outer; }
+    }
+  }
+  // 开垦
+  if (G.shovels > 0) {
+    outer2:
+    for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+      if (isShelfCell(c, r) && G.wasteland[r][c]) { G.wasteland[r][c] = false; G.shovels--; break outer2; }
+    }
+  }
+  if (G.hand.every(h => h === null) && G.buns >= RECRUIT_COST) recruit();
+  if (G.waveState === 'prep') startWave();
+}
+
+// ---------- 主循环与适配 ----------
+function resize() {
+  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.style.width = Math.floor(W * s) + 'px';
+  canvas.style.height = Math.floor(H * s) + 'px';
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+}
+window.addEventListener('resize', resize);
+
+let lastT = 0;
+function loop(t) {
+  const dt = Math.min(0.05, (t - lastT) / 1000 || 0);
+  lastT = t;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+
+// ---------- 启动 ----------
+(function init() {
+  try { G.bestEndless = parseInt(localStorage.getItem(SAVE_KEY) || '0', 10) || 0; } catch (e) { G.bestEndless = 0; }
+  const q = new URLSearchParams(location.search);
+  G.auto = q.get('auto') === '1';
+  resetGame(q.get('mode') === 'endless' ? 'endless' : 'map');
+  if (G.auto) { G.scene = 'play'; G.buns = 99999; }
+  makeBackground();
+  resize();
+  requestAnimationFrame(loop);
+  // 调试钩子：同步推进游戏时间（秒）
+  window.__step = (sec) => { const n = Math.floor(sec * 60); for (let i = 0; i < n; i++) update(1 / 60); render(); };
+})();
+</script>
+</body>
+</html>
